@@ -59,7 +59,13 @@ if not SKIP_CUDA_BUILD:
     _, bare_metal_version = get_cuda_bare_metal_version(CUDA_HOME)
     if bare_metal_version < Version("12.8"):
         raise RuntimeError("Sage3 is only supported on CUDA 12.8 and above")
-    cc_major, cc_minor = torch.cuda.get_device_capability()
+    target_sm = os.getenv("SAGEATTN3_SM")
+    if target_sm is None:
+        cc_major, cc_minor = torch.cuda.get_device_capability()
+    else:
+        if target_sm not in {"100", "120", "121"}:
+            raise ValueError("SAGEATTN3_SM must be 100, 120 or 121")
+        cc_major, cc_minor = int(target_sm[:-1]), int(target_sm[-1])
     if (cc_major, cc_minor) == (10, 0):  # sm_100
         cc_flag.append("-gencode")
         cc_flag.append("arch=compute_100a,code=sm_100a")
@@ -88,7 +94,7 @@ if not SKIP_CUDA_BUILD:
     nvcc_flags = [
         "-O3",
         # "-O0",
-        "-std=c++17",
+        "-std=c++20",
         "-U__CUDA_NO_HALF_OPERATORS__",
         "-U__CUDA_NO_HALF_CONVERSIONS__",
         "-U__CUDA_NO_BFLOAT16_OPERATORS__",
@@ -119,7 +125,7 @@ if not SKIP_CUDA_BUILD:
             name="fp4attn_cuda",
             sources=["sageattn3/blackwell/api.cu"],
             extra_compile_args={
-                "cxx": ["-O3", "-std=c++17"],
+                "cxx": ["-O3", "-std=c++20"],
                 "nvcc": append_nvcc_threads(
                     nvcc_flags + ["-DEXECMODE=0"] + cc_flag
                 ),
@@ -134,7 +140,7 @@ if not SKIP_CUDA_BUILD:
             name="fp4quant_cuda",
             sources=["sageattn3/quantization/fp4_quantization_4d.cu"],
             extra_compile_args={
-                "cxx": ["-O3", "-std=c++17"],
+                "cxx": ["-O3", "-std=c++20"],
                 "nvcc": append_nvcc_threads(
                     nvcc_flags + ["-DEXECMODE=0"] + cc_flag
                 ),

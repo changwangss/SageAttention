@@ -79,6 +79,8 @@ struct Flash_fwd_params : public Qkv_params {
 
     // The O matrix (output).
     void * __restrict__ o_ptr;
+    const float* __restrict__ value_means_ptr;
+    bool p_normalization;
     void * __restrict__ oaccum_ptr;
     void * __restrict__ s_ptr;
 

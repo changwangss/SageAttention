@@ -36,11 +36,13 @@ struct SoftmaxFused{
 
     CUTLASS_DEVICE SoftmaxFused(){};
 
-    template<bool FirstTile, bool InfCheck = false, typename TensorAcc, typename TensorMax>
+    template<bool FirstTile, bool InfCheck = false,
+             typename TensorAcc, typename TensorMax>
     CUTLASS_DEVICE auto online_softmax_with_quant(
         TensorAcc& acc, 
         TensorMax& AbsMaxP,
-        const float softmax_scale_log2
+        const float softmax_scale_log2,
+        bool p_normalization
     ) {
         Tensor acc_reduction_view = make_tensor(acc.data(), flash::convert_to_reduction_layout(acc.layout()));
         Tensor acc_conversion_view = make_tensor(acc.data(), flash::convert_to_conversion_layout(acc.layout()));
@@ -79,11 +81,13 @@ struct SoftmaxFused{
                     AbsMaxP(mi, sfi) = flash::ptx_exp2(AbsMaxP(mi, sfi) * softmax_scale_log2 - max_scaled + fp4_scale_log2);
                 }
             }
-            CUTLASS_PRAGMA_UNROLL
-            for (int mi = 0; mi < size<0>(acc_reduction_view); mi++) {
+            if (!p_normalization) {
                 CUTLASS_PRAGMA_UNROLL
-                for (int ni = 0; ni < size<1>(acc_reduction_view); ni++) {
-                    row_sum(mi) += acc_reduction_view(mi, ni);
+                for (int mi = 0; mi < size<0>(acc_reduction_view); mi++) {
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int ni = 0; ni < size<1>(acc_reduction_view); ni++) {
+                        row_sum(mi) += acc_reduction_view(mi, ni);
+                    }
                 }
             }
         }
@@ -119,7 +123,9 @@ struct SoftmaxFused{
                 CUTLASS_PRAGMA_UNROLL
                 for (int ni = 0; ni < size<1>(acc_reduction_view); ni++) {
                     acc_reduction_view(mi, ni) = flash::ptx_exp2(acc_reduction_view(mi, ni) * softmax_scale_log2 - max_scaled);
-                    row_sum(mi) += acc_reduction_view(mi, ni);
+                    if (!p_normalization) {
+                        row_sum(mi) += acc_reduction_view(mi, ni);
+                    }
                 }
                 CUTLASS_PRAGMA_UNROLL
                 for (int sfi = 0; sfi < size<1>(AbsMaxP); sfi++) {

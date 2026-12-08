@@ -213,7 +213,9 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
         const float softmax_scale,
         bool is_causal, 
         bool per_block_mean,
-        bool is_bf16
+        bool is_bf16,
+        const c10::optional<at::Tensor>& value_means,
+        bool p_normalization
     ) {
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -251,6 +253,15 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
     const int unpacked_head_size = head_size_og * 2;
     const int seqlen_k = k.size(2);
     const int num_heads_k = k.size(1);
+
+    if (value_means.has_value()) {
+        const auto& means = *value_means;
+        TORCH_CHECK(!is_causal, "Value smoothing requires noncausal attention");
+        TORCH_CHECK(means.device() == q.device(), "Value means must be on the query device");
+        TORCH_CHECK(means.dtype() == at::kFloat && means.is_contiguous(),
+                    "Value means must be contiguous FP32");
+        CHECK_SHAPE(means, batch_size, num_heads_k, seqlen_k / 128, unpacked_head_size);
+    }
     
     TORCH_CHECK(batch_size > 0, "batch size must be postive");
     TORCH_CHECK(unpacked_head_size <= 256, "FlashAttention forward only supports head dimension at most 256");
@@ -307,6 +318,8 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
                      per_block_mean,
                      is_bf16
                     );
+    params.p_normalization = p_normalization && !is_causal;
+    params.value_means_ptr = value_means.has_value() ? value_means->data_ptr<float>() : nullptr;
     // TODO: 132 sm count?
     auto tile_count_semaphore = is_causal ? torch::full({1}, 132, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));
     params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>();
@@ -337,5 +350,12 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "FlashAttention";
-    m.def("fwd", &mha_fwd, "Forward pass");
+    m.def("fwd", &mha_fwd, "Forward pass",
+          pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
+          pybind11::arg("sfq"), pybind11::arg("sfk"), pybind11::arg("sfv"),
+          pybind11::arg("delta_s"), pybind11::arg("unpadded_k"), pybind11::arg("out"),
+          pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
+          pybind11::arg("per_block_mean"), pybind11::arg("is_bf16"),
+          pybind11::arg("value_means") = pybind11::none(),
+          pybind11::arg("p_normalization") = true);
 }

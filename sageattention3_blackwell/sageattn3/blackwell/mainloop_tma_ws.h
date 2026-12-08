@@ -174,6 +174,8 @@ struct CollectiveMainloopFwd {
         ShapeQKV const shape_ds;
         StrideQKV const stride_ds;
         float const softmax_scale_log2;
+        const float* value_means;
+        bool p_normalization;
     };
 
     // Device side kernel params
@@ -194,6 +196,8 @@ struct CollectiveMainloopFwd {
         TMA_SFVt tma_load_SFVt;
         TMA_DS tma_load_DS;
         float const softmax_scale_log2;
+        const float* value_means;
+        bool p_normalization;
     };
 
 
@@ -261,7 +265,9 @@ struct CollectiveMainloopFwd {
                 tma_load_K, tma_load_sfk,
                 tma_load_Vt, tma_load_sfvt,
                 tma_load_ds, 
-                args.softmax_scale_log2};
+                args.softmax_scale_log2,
+                args.value_means,
+                args.p_normalization};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -585,6 +591,8 @@ struct CollectiveMainloopFwd {
         int thread_idx,
         int work_idx,
         int m_block,
+        int bidh,
+        int bidb,
         SharedStorage& shared_storage
         ) {
 
@@ -668,6 +676,46 @@ struct CollectiveMainloopFwd {
         int const seqlen_k = get<0>(mainloop_params.shape_K);
         int const unpadded_seqlen_k = get<0>(mainloop_params.unpadded_shape_K);
         int n_block = n_block_count - 1;
+        const bool p_normalization = !Is_causal && mainloop_params.p_normalization;
+        auto tile_probability_mass = make_fragment_like(softmax_fused.row_sum);
+        clear(tile_probability_mass);
+        const float* value_means = mainloop_params.value_means;
+        if (value_means != nullptr) {
+            static_assert(kBlockN == 128, "Value means are computed per 128 keys");
+            const int64_t batch_head = int64_t(bidb) * get<2>(mainloop_params.shape_K) + bidh;
+            value_means += batch_head * (seqlen_k / kBlockN) * kBlockK;
+        }
+
+        auto finish_probability_tile = [&](auto& output, int key_tile) {
+            if constexpr (!Is_causal) {
+                if (p_normalization) {
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int mi = 0; mi < size(tile_probability_mass); ++mi) {
+                        softmax_fused.row_sum(mi) += tile_probability_mass(mi);
+                    }
+                }
+                if (value_means != nullptr) {
+                    auto coordinates = thread_mma_pv.partition_C(
+                        make_identity_tensor(select<0, 2>(TileShape_MNK{})));
+                    auto coordinate_rows = flash::convert_to_reduction_tensor(coordinates);
+                    // Keep the view on the caller's accumulator fragment.
+                    auto output_rows = make_tensor(
+                        output.data(), flash::convert_to_reduction_layout(output.layout()));
+                    const float* mean = value_means + key_tile * kBlockK;
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int mi = 0; mi < size<0>(output_rows); ++mi) {
+                        flash::SumOp<float> add;
+                        float mass = flash::Allreduce<4>::run(tile_probability_mass(mi), add);
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int ni = 0; ni < size<1>(output_rows); ++ni) {
+                            int channel = int(get<1>(coordinate_rows(mi, ni)));
+                            output_rows(mi, ni) = fmaf(mass, mean[channel], output_rows(mi, ni));
+                        }
+                    }
+                }
+                clear(tile_probability_mass);
+            }
+        };
 
         auto copy_k_block = [&](auto block_id) {
             auto tSsK_stage = tSsK(_, _, _, smem_pipe_read_k.index());
@@ -770,6 +818,7 @@ struct CollectiveMainloopFwd {
         
             CUTLASS_PRAGMA_UNROLL
             for (int mma_m = 0; mma_m < size<1>(tOrP); ++mma_m) {
+                    uint32_t local_sfp = SFP_uint32_view(_0{}, _0{}, mma_m);
                     CUTLASS_PRAGMA_UNROLL
                     for (int i = 0; i < 4; ++i) {
                         flash::packed_float_to_e2m1(
@@ -783,8 +832,22 @@ struct CollectiveMainloopFwd {
                             acc_conversion_stagek(make_coord(_7{}, i), mma_m),
                             tOrP_uint32_view(i, mma_m)
                         );
+                        if (p_normalization || value_means != nullptr) {
+                            // The eight scores in this word share the local scale byte.
+                            uint32_t probabilities = tOrP_uint32_view(i, mma_m);
+                            constexpr uint32_t doubled_e2m1 = 0xc8643210u;
+                            int doubled_sum = 0;
+                            CUTLASS_PRAGMA_UNROLL
+                            for (int j = 0; j < 8; ++j) {
+                                const unsigned code = (probabilities >> (4 * j)) & 7u;
+                                doubled_sum += (doubled_e2m1 >> (4 * code)) & 0xfu;
+                            }
+                            const auto scale_byte = static_cast<uint8_t>(local_sfp >> (8 * i));
+                            const float scale = static_cast<float>(cutlass::float_ue4m3_t::bitcast(scale_byte));
+                            const int row = 2 * mma_m + (i & 1);
+                            tile_probability_mass(row) += (0.5f * doubled_sum) * scale;
+                        }
                     }
-                    uint32_t local_sfp = SFP_uint32_view(_0{}, _0{}, mma_m);
                     uint32_t peer_sfp  = __shfl_xor_sync(int32_t(-1), local_sfp, 2);
                     if ((quad_id & 1) == 0) {
                         uint32_t sfp = (local_sfp & MASK) | ((peer_sfp & MASK) << 8);
@@ -796,7 +859,8 @@ struct CollectiveMainloopFwd {
             }
         };
 
-        softmax_fused.template online_softmax_with_quant</*Is_first=*/true>(tSrS, AbsMaxP, mainloop_params.softmax_scale_log2);
+        softmax_fused.template online_softmax_with_quant<true, false>(
+            tSrS, AbsMaxP, mainloop_params.softmax_scale_log2, p_normalization);
 
         consumer_wait(pipeline_v, smem_pipe_read_v);
         copy_v_block(_0{});
@@ -814,6 +878,7 @@ struct CollectiveMainloopFwd {
             }
         }
         
+        finish_probability_tile(tOrO_store, n_block);
         n_block--;
         constexpr int n_masking_steps = !Is_causal ? 1 : cute::ceil_div(kBlockM, kBlockN) + 1;
         // // Only go through these if Is_causal, since n_masking_steps = 1 when !Is_causal
@@ -842,7 +907,8 @@ struct CollectiveMainloopFwd {
                     tSrS(i) = -INFINITY;
                 }
             }
-            softmax_fused.template online_softmax_with_quant</*Is_first=*/false>(tSrS, AbsMaxP, mainloop_params.softmax_scale_log2);
+            softmax_fused.template online_softmax_with_quant<false, false>(
+                tSrS, AbsMaxP, mainloop_params.softmax_scale_log2, p_normalization);
             Tensor tOrO = make_fragment_like(tOrO_store);
             consumer_wait(pipeline_v, smem_pipe_read_v);
             copy_v_block(_0{});
@@ -879,7 +945,8 @@ struct CollectiveMainloopFwd {
                     ++smem_pipe_read_k;
                 }
             }
-            softmax_fused.template online_softmax_with_quant</*Is_first=*/false>(tSrS, AbsMaxP, mainloop_params.softmax_scale_log2);
+            softmax_fused.template online_softmax_with_quant<false, false>(
+                tSrS, AbsMaxP, mainloop_params.softmax_scale_log2, p_normalization);
             Tensor tOrO = make_fragment_like(tOrO_store);
             consumer_wait(pipeline_v, smem_pipe_read_v);
             copy_v_block(_0{});
@@ -896,6 +963,7 @@ struct CollectiveMainloopFwd {
                     ++smem_pipe_read_v;
                 }
             }
+            finish_probability_tile(tOrO, n_block);
             softmax_fused.rescale_o(tOrO_store, tOrO);
         }
         softmax_fused.finalize(tOrO_store);

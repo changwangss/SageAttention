@@ -21,6 +21,7 @@ from typing import Tuple
 from torch.nn.functional import scaled_dot_product_attention as sdpa
 import fp4attn_cuda
 import fp4quant_cuda
+from .value_smoothing import smooth_values
 
 
 @triton.jit
@@ -122,19 +123,27 @@ def blockscaled_fp4_attn(qlist: Tuple,
                          KL: int,
                          is_causal: bool = False, 
                          per_block_mean: bool = True,
-                         is_bf16: bool = True
+                         is_bf16: bool = True,
+                         value_means: torch.Tensor | None = None,
+                         p_normalization: bool = True,
                         ):
     softmax_scale = (qlist[0].shape[-1] * 2) ** (-0.5)
-    return fp4attn_cuda.fwd(qlist[0], klist[0], vlist[0], qlist[1], klist[1], vlist[1], delta_s, KL, None, softmax_scale, is_causal, per_block_mean, is_bf16)
+    return fp4attn_cuda.fwd(qlist[0], klist[0], vlist[0], qlist[1], klist[1], vlist[1], delta_s, KL, None, softmax_scale, is_causal, per_block_mean, is_bf16, value_means, p_normalization)
 
 
-def sageattn3_blackwell(q, k, v, attn_mask = None, is_causal = False, per_block_mean = True, **kwargs):
+def sageattn3_blackwell(q, k, v, attn_mask=None, is_causal=False, per_block_mean=True, *,
+                       p_normalization=True, value_smoothing=False, value_smoothing_reorder=True, **kwargs):
     if q.size(-1) >= 256:
         print(f"Unsupported Headdim {q.size(-1)}")
         return sdpa(q, k, v, is_causal = is_causal)
     QL = q.size(2)
     KL = k.size(2)
     is_bf16 = q.dtype == torch.bfloat16
+    value_means = None
+    if value_smoothing:
+        if is_causal or attn_mask is not None or KL == 0 or k.shape != v.shape:
+            raise ValueError("Value smoothing requires nonempty noncausal attention with matching K/V shapes")
+        k, v, value_means = smooth_values(k, v, reorder=value_smoothing_reorder)
     q, k, v, delta_s = preprocess_qkv(q, k, v, per_block_mean)
     qlist_from_cuda = scale_and_quant_fp4(q)
     klist_from_cuda = scale_and_quant_fp4_permute(k)
@@ -147,6 +156,8 @@ def sageattn3_blackwell(q, k, v, attn_mask = None, is_causal = False, per_block_
     KL,
     is_causal,
     per_block_mean,
-    is_bf16
+    is_bf16,
+    value_means,
+    p_normalization,
     )[0][:, :, :QL, :].contiguous()
     return o_fp4
