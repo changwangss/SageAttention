@@ -24,6 +24,17 @@ namespace flash {
 
 using namespace cute;
 
+__forceinline__ __device__ float softmax_exp2_bf16(float x) {
+    float result;
+    asm volatile(
+        "{ .reg .b16 input, output;\n"
+        "  cvt.rn.bf16.f32 input, %1;\n"
+        "  ex2.approx.ftz.bf16 output, input;\n"
+        "  cvt.f32.bf16 %0, output; }"
+        : "=f"(result) : "f"(x));
+    return result;
+}
+
 template <int Rows>
 struct SoftmaxFused{
 
@@ -74,11 +85,11 @@ struct SoftmaxFused{
                                         : (row_max(mi) * softmax_scale_log2 + fp8_scalexfp4_scale_log2);
                 CUTLASS_PRAGMA_UNROLL
                 for (int ni = 0; ni < size<1>(acc_reduction_view); ni++) {
-                    acc_reduction_view(mi, ni) = flash::ptx_exp2(acc_reduction_view(mi, ni) * softmax_scale_log2 - max_scaled);
+                    acc_reduction_view(mi, ni) = flash::softmax_exp2_bf16(acc_reduction_view(mi, ni) * softmax_scale_log2 - max_scaled);
                 }
                 CUTLASS_PRAGMA_UNROLL
                 for (int sfi = 0; sfi < size<1>(AbsMaxP); sfi++) {
-                    AbsMaxP(mi, sfi) = flash::ptx_exp2(AbsMaxP(mi, sfi) * softmax_scale_log2 - max_scaled + fp4_scale_log2);
+                    AbsMaxP(mi, sfi) = flash::softmax_exp2_bf16(AbsMaxP(mi, sfi) * softmax_scale_log2 - max_scaled + fp4_scale_log2);
                 }
             }
             if (!p_normalization) {
@@ -114,7 +125,7 @@ struct SoftmaxFused{
                 float scores_max_cur = !InfCheck
                                         ? row_max(mi)
                                         : (row_max(mi) == -INFINITY ? 0.0f : row_max(mi));
-                scores_scale(mi) = flash::ptx_exp2((scores_max_prev(mi) - scores_max_cur) * softmax_scale_log2);
+                scores_scale(mi) = flash::softmax_exp2_bf16((scores_max_prev(mi) - scores_max_cur) * softmax_scale_log2);
 
                 const float max_scaled = InfCheck
                                         ? (row_max(mi) == -INFINITY ? 0.f : (row_max(mi) * softmax_scale_log2 + fp8_scalexfp4_scale_log2))
@@ -122,14 +133,14 @@ struct SoftmaxFused{
                 row_sum(mi) = row_sum(mi) * scores_scale(mi);
                 CUTLASS_PRAGMA_UNROLL
                 for (int ni = 0; ni < size<1>(acc_reduction_view); ni++) {
-                    acc_reduction_view(mi, ni) = flash::ptx_exp2(acc_reduction_view(mi, ni) * softmax_scale_log2 - max_scaled);
+                    acc_reduction_view(mi, ni) = flash::softmax_exp2_bf16(acc_reduction_view(mi, ni) * softmax_scale_log2 - max_scaled);
                     if (!p_normalization) {
                         row_sum(mi) += acc_reduction_view(mi, ni);
                     }
                 }
                 CUTLASS_PRAGMA_UNROLL
                 for (int sfi = 0; sfi < size<1>(AbsMaxP); sfi++) {
-                    AbsMaxP(mi, sfi) = flash::ptx_exp2(AbsMaxP(mi, sfi) * softmax_scale_log2 - max_scaled + fp4_scale_log2);
+                    AbsMaxP(mi, sfi) = flash::softmax_exp2_bf16(AbsMaxP(mi, sfi) * softmax_scale_log2 - max_scaled + fp4_scale_log2);
                 }
                 // scores_scale(mi) = max_scaled;
             }
