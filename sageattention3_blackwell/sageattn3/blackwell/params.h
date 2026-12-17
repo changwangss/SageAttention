@@ -81,6 +81,7 @@ struct Flash_fwd_params : public Qkv_params {
     void * __restrict__ o_ptr;
     const float* __restrict__ value_means_ptr;
     bool p_normalization;
+    bool bf16_row_sum;
     void * __restrict__ oaccum_ptr;
     void * __restrict__ s_ptr;
 

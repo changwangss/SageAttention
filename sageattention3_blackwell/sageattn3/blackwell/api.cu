@@ -215,7 +215,8 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
         bool per_block_mean,
         bool is_bf16,
         const c10::optional<at::Tensor>& value_means,
-        bool p_normalization
+        bool p_normalization,
+        bool bf16_row_sum
     ) {
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -319,6 +320,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
                      is_bf16
                     );
     params.p_normalization = p_normalization && !is_causal;
+    params.bf16_row_sum = bf16_row_sum;
     params.value_means_ptr = value_means.has_value() ? value_means->data_ptr<float>() : nullptr;
     // TODO: 132 sm count?
     auto tile_count_semaphore = is_causal ? torch::full({1}, 132, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));
@@ -357,5 +359,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
           pybind11::arg("per_block_mean"), pybind11::arg("is_bf16"),
           pybind11::arg("value_means") = pybind11::none(),
-          pybind11::arg("p_normalization") = true);
+          pybind11::arg("p_normalization") = true,
+          pybind11::arg("bf16_row_sum") = false);
 }

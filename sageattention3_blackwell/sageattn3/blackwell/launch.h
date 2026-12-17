@@ -103,10 +103,12 @@ void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream) {
     BOOL_SWITCH(params.is_causal, Is_causal, [&] {
         BOOL_SWITCH(params.per_block_mean, per_block, [&] {
             if constexpr (Headdim == 64 || Headdim == 128) {
-                run_flash_fwd<
-                    Flash_fwd_kernel_traits<Headdim, 128, 128, 3, 1, per_block, T, O>,
-                    Is_causal
-                >(params, stream);
+                BOOL_SWITCH(params.bf16_row_sum, Bf16RowSum, [&] {
+                    run_flash_fwd<
+                        Flash_fwd_kernel_traits<Headdim, 128, 128, 3, 1, per_block, T, O, Bf16RowSum>,
+                        Is_causal
+                    >(params, stream);
+                });
             } else {
                 static_assert(Headdim == 64 || Headdim == 128, "Unsupported Headdim");
             }

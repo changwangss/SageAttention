@@ -691,7 +691,7 @@ struct CollectiveMainloopFwd {
                 if (p_normalization) {
                     CUTLASS_PRAGMA_UNROLL
                     for (int mi = 0; mi < size(tile_probability_mass); ++mi) {
-                        softmax_fused.row_sum(mi) += tile_probability_mass(mi);
+                        softmax_fused.accumulate_row_sum(mi, tile_probability_mass(mi));
                     }
                 }
                 if (value_means != nullptr) {

@@ -19,6 +19,7 @@
 #include "cute/tensor.hpp"
 #include "cutlass/numeric_types.h"
 #include "utils.h"
+#include <cuda_bf16.h>
 
 namespace flash {
 
@@ -35,7 +36,7 @@ __forceinline__ __device__ float softmax_exp2_bf16(float x) {
     return result;
 }
 
-template <int Rows>
+template <int Rows, bool Bf16RowSum = false>
 struct SoftmaxFused{
 
     using TensorT = decltype(make_fragment_like<float>(Shape<Int<Rows>>{}));
@@ -46,6 +47,24 @@ struct SoftmaxFused{
     static constexpr int RowReductionThr = 4;
 
     CUTLASS_DEVICE SoftmaxFused(){};
+
+    CUTLASS_DEVICE void accumulate_row_sum(int row, float increment) {
+        if constexpr (Bf16RowSum) {
+            row_sum(row) = __bfloat162float(__hadd(__float2bfloat16_rn(row_sum(row)),
+                                                  __float2bfloat16_rn(increment)));
+        } else {
+            row_sum(row) += increment;
+        }
+    }
+
+    CUTLASS_DEVICE void rescale_row_sum(int row) {
+        if constexpr (Bf16RowSum) {
+            row_sum(row) = __bfloat162float(__hmul(__float2bfloat16_rn(row_sum(row)),
+                                                  __float2bfloat16_rn(scores_scale(row))));
+        } else {
+            row_sum(row) *= scores_scale(row);
+        }
+    }
 
     template<bool FirstTile, bool InfCheck = false,
              typename TensorAcc, typename TensorMax>
@@ -97,7 +116,7 @@ struct SoftmaxFused{
                 for (int mi = 0; mi < size<0>(acc_reduction_view); mi++) {
                     CUTLASS_PRAGMA_UNROLL
                     for (int ni = 0; ni < size<1>(acc_reduction_view); ni++) {
-                        row_sum(mi) += acc_reduction_view(mi, ni);
+                        accumulate_row_sum(mi, acc_reduction_view(mi, ni));
                     }
                 }
             }
@@ -130,12 +149,12 @@ struct SoftmaxFused{
                 const float max_scaled = InfCheck
                                         ? (row_max(mi) == -INFINITY ? 0.f : (row_max(mi) * softmax_scale_log2 + fp8_scalexfp4_scale_log2))
                                         : (row_max(mi) * softmax_scale_log2 + fp8_scalexfp4_scale_log2);
-                row_sum(mi) = row_sum(mi) * scores_scale(mi);
+                rescale_row_sum(mi);
                 CUTLASS_PRAGMA_UNROLL
                 for (int ni = 0; ni < size<1>(acc_reduction_view); ni++) {
                     acc_reduction_view(mi, ni) = flash::softmax_exp2_bf16(acc_reduction_view(mi, ni) * softmax_scale_log2 - max_scaled);
                     if (!p_normalization) {
-                        row_sum(mi) += acc_reduction_view(mi, ni);
+                        accumulate_row_sum(mi, acc_reduction_view(mi, ni));
                     }
                 }
                 CUTLASS_PRAGMA_UNROLL
@@ -161,7 +180,7 @@ struct SoftmaxFused{
             CUTLASS_PRAGMA_UNROLL
             for (int i = 1; i < RowReductionThr; i <<= 1) {
                 float sum_recv = __shfl_xor_sync(int32_t(-1), row_sum(mi), i);
-                row_sum(mi) += sum_recv;
+                accumulate_row_sum(mi, sum_recv);
             }
             float sum = row_sum(mi);
             float inv_sum = (sum == 0.f || sum != sum) ? 0.f : 1 / sum;

@@ -73,13 +73,15 @@ template <
     int kClusterM_, 
     bool BlockMean_,
     typename ElementPairType_ = cutlass::nv_float4_t<cutlass::float_e2m1_t>, 
-    typename ElementOut_ = cutlass::bfloat16_t
+    typename ElementOut_ = cutlass::bfloat16_t,
+    bool Bf16RowSum_ = false
 >
 struct Flash_fwd_kernel_traits {
     static constexpr int kBlockM = kBlockM_;
     static constexpr int kBlockN = kBlockN_;
     static constexpr int kHeadDim = kHeadDim_;
     static constexpr bool BlockMean = BlockMean_;
+    static constexpr bool Bf16RowSum = Bf16RowSum_;
     static constexpr bool SmoothQ = true;
     static_assert(kHeadDim % 32 == 0);
     static_assert(kBlockM == 64 || kBlockM == 128);
