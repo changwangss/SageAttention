@@ -36,7 +36,18 @@ __forceinline__ __device__ float softmax_exp2_bf16(float x) {
     return result;
 }
 
-template <int Rows, bool Bf16RowSum = false>
+// CUDA scalar TF32 emulation: round the binary32 representation to TF32.
+__forceinline__ __device__ float round_tf32(float x) {
+    unsigned int bits;
+    asm volatile("cvt.rn.tf32.f32 %0, %1;" : "=r"(bits) : "f"(x));
+    return __uint_as_float(bits);
+}
+
+__forceinline__ __device__ float softmax_exp2_tf32(float x) {
+    return round_tf32(flash::ptx_exp2(round_tf32(x)));
+}
+
+template <int Rows, bool LowPrecisionRowSum = false>
 struct SoftmaxFused{
 
     using TensorT = decltype(make_fragment_like<float>(Shape<Int<Rows>>{}));
@@ -46,23 +57,58 @@ struct SoftmaxFused{
     static constexpr float fp4_scale_log2 = -2.584962500721156f; // log2f(fp4_scale)
     static constexpr int RowReductionThr = 4;
 
-    CUTLASS_DEVICE SoftmaxFused(){};
+    const bool tf32_exp;
+    const bool tf32_row_sum;
+    const bool tile_row_sum;
+
+    CUTLASS_DEVICE SoftmaxFused(bool tf32_exp = false, bool tf32_row_sum = false,
+                              bool tile_row_sum = false)
+        : tf32_exp(tf32_exp), tf32_row_sum(tf32_row_sum), tile_row_sum(tile_row_sum) {}
+
+    CUTLASS_DEVICE float exp2(float x) const {
+        return tf32_exp ? flash::softmax_exp2_tf32(x) : flash::softmax_exp2_bf16(x);
+    }
+
+    CUTLASS_DEVICE float add_row_sum(float a, float b) const {
+        if constexpr (LowPrecisionRowSum) {
+            if (tf32_row_sum) {
+                return round_tf32(round_tf32(a) + round_tf32(b));
+            }
+            return __bfloat162float(__hadd(__float2bfloat16_rn(a), __float2bfloat16_rn(b)));
+        }
+        return a + b;
+    }
 
     CUTLASS_DEVICE void accumulate_row_sum(int row, float increment) {
-        if constexpr (Bf16RowSum) {
-            row_sum(row) = __bfloat162float(__hadd(__float2bfloat16_rn(row_sum(row)),
-                                                  __float2bfloat16_rn(increment)));
-        } else {
-            row_sum(row) += increment;
-        }
+        row_sum(row) = add_row_sum(row_sum(row), increment);
     }
 
     CUTLASS_DEVICE void rescale_row_sum(int row) {
-        if constexpr (Bf16RowSum) {
-            row_sum(row) = __bfloat162float(__hmul(__float2bfloat16_rn(row_sum(row)),
-                                                  __float2bfloat16_rn(scores_scale(row))));
+        if constexpr (LowPrecisionRowSum) {
+            if (tf32_row_sum) {
+                row_sum(row) = round_tf32(round_tf32(row_sum(row)) * round_tf32(scores_scale(row)));
+            } else {
+                row_sum(row) = __bfloat162float(__hmul(__float2bfloat16_rn(row_sum(row)),
+                                                      __float2bfloat16_rn(scores_scale(row))));
+            }
         } else {
             row_sum(row) *= scores_scale(row);
+        }
+    }
+
+    // Keep FP32 and historical sequential low-precision accumulation available.
+    // For tile mode, add each probability into a short-lived local sum instead.
+    CUTLASS_DEVICE void accumulate_probability(int row, float increment, float& tile_sum) {
+        if (LowPrecisionRowSum && tile_row_sum) {
+            tile_sum = add_row_sum(tile_sum, increment);
+        } else {
+            accumulate_row_sum(row, increment);
+        }
+    }
+
+    CUTLASS_DEVICE void finish_tile_sum(int row, float tile_sum) {
+        if (LowPrecisionRowSum && tile_row_sum) {
+            accumulate_row_sum(row, tile_sum);
         }
     }
 
@@ -104,20 +150,22 @@ struct SoftmaxFused{
                                         : (row_max(mi) * softmax_scale_log2 + fp8_scalexfp4_scale_log2);
                 CUTLASS_PRAGMA_UNROLL
                 for (int ni = 0; ni < size<1>(acc_reduction_view); ni++) {
-                    acc_reduction_view(mi, ni) = flash::softmax_exp2_bf16(acc_reduction_view(mi, ni) * softmax_scale_log2 - max_scaled);
+                    acc_reduction_view(mi, ni) = exp2(acc_reduction_view(mi, ni) * softmax_scale_log2 - max_scaled);
                 }
                 CUTLASS_PRAGMA_UNROLL
                 for (int sfi = 0; sfi < size<1>(AbsMaxP); sfi++) {
-                    AbsMaxP(mi, sfi) = flash::softmax_exp2_bf16(AbsMaxP(mi, sfi) * softmax_scale_log2 - max_scaled + fp4_scale_log2);
+                    AbsMaxP(mi, sfi) = exp2(AbsMaxP(mi, sfi) * softmax_scale_log2 - max_scaled + fp4_scale_log2);
                 }
             }
             if (!p_normalization) {
                 CUTLASS_PRAGMA_UNROLL
                 for (int mi = 0; mi < size<0>(acc_reduction_view); mi++) {
+                    float tile_sum = 0.f;
                     CUTLASS_PRAGMA_UNROLL
                     for (int ni = 0; ni < size<1>(acc_reduction_view); ni++) {
-                        accumulate_row_sum(mi, acc_reduction_view(mi, ni));
+                        accumulate_probability(mi, acc_reduction_view(mi, ni), tile_sum);
                     }
+                    finish_tile_sum(mi, tile_sum);
                 }
             }
         }
@@ -144,22 +192,24 @@ struct SoftmaxFused{
                 float scores_max_cur = !InfCheck
                                         ? row_max(mi)
                                         : (row_max(mi) == -INFINITY ? 0.0f : row_max(mi));
-                scores_scale(mi) = flash::softmax_exp2_bf16((scores_max_prev(mi) - scores_max_cur) * softmax_scale_log2);
+                scores_scale(mi) = exp2((scores_max_prev(mi) - scores_max_cur) * softmax_scale_log2);
 
                 const float max_scaled = InfCheck
                                         ? (row_max(mi) == -INFINITY ? 0.f : (row_max(mi) * softmax_scale_log2 + fp8_scalexfp4_scale_log2))
                                         : (row_max(mi) * softmax_scale_log2 + fp8_scalexfp4_scale_log2);
                 rescale_row_sum(mi);
+                float tile_sum = 0.f;
                 CUTLASS_PRAGMA_UNROLL
                 for (int ni = 0; ni < size<1>(acc_reduction_view); ni++) {
-                    acc_reduction_view(mi, ni) = flash::softmax_exp2_bf16(acc_reduction_view(mi, ni) * softmax_scale_log2 - max_scaled);
+                    acc_reduction_view(mi, ni) = exp2(acc_reduction_view(mi, ni) * softmax_scale_log2 - max_scaled);
                     if (!p_normalization) {
-                        accumulate_row_sum(mi, acc_reduction_view(mi, ni));
+                        accumulate_probability(mi, acc_reduction_view(mi, ni), tile_sum);
                     }
                 }
+                if (!p_normalization) finish_tile_sum(mi, tile_sum);
                 CUTLASS_PRAGMA_UNROLL
                 for (int sfi = 0; sfi < size<1>(AbsMaxP); sfi++) {
-                    AbsMaxP(mi, sfi) = flash::softmax_exp2_bf16(AbsMaxP(mi, sfi) * softmax_scale_log2 - max_scaled + fp4_scale_log2);
+                    AbsMaxP(mi, sfi) = exp2(AbsMaxP(mi, sfi) * softmax_scale_log2 - max_scaled + fp4_scale_log2);
                 }
                 // scores_scale(mi) = max_scaled;
             }

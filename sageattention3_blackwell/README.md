@@ -80,3 +80,28 @@ attn_output = sageattn3_blackwell(q, k, v, is_causal=False)
   year={2025}
 }
 ```
+
+### Native Sage3 softmax precision experiments
+
+This experiment branch defaults to BF16 exp and FP32 row sum, as in the previous BF16-exp build. The optional switches on `sageattn3_blackwell` are:
+
+| Keyword | Effect |
+| --- | --- |
+| `tf32_exp=True` | Round the base-2 exp input and FP32 `exp2` result to TF32. |
+| `bf16_row_sum=True` | Round each row-sum update, online rescaling multiplication and final inter-thread reduction to BF16. |
+| `tf32_row_sum=True` | Emulate TF32 precision in those same row-sum operations using FP32 arithmetic with TF32 rounding. |
+| `tile_row_sum=True` | For the original pre-quantization P denominator and a low-precision row sum, sum the local P values within each 128-token K tile before updating the persistent row sum. |
+
+The BF16 and TF32 row-sum switches are mutually exclusive. With both disabled, the row sum is FP32. The tile switch defaults to false, preserving the previous sequential behavior for reproducibility. The original P denominator is selected by `p_normalization=False`.
+
+```python
+# BF16 exp + BF16 row sum, tile accumulation.
+y = sageattn3_blackwell(q, k.clone(), v, p_normalization=False,
+                        bf16_row_sum=True, tile_row_sum=True)
+
+# TF32-rounded exp + TF32 row sum, tile accumulation.
+y = sageattn3_blackwell(q, k.clone(), v, p_normalization=False,
+                        tf32_exp=True, tf32_row_sum=True, tile_row_sum=True)
+```
+
+The short-lived tile accumulator and the persistent row sum both use the selected low-precision arithmetic. The tile change reduces the number of updates to the persistent accumulator, which is especially important for long key sequences. The TF32-rounded mode is a numerical emulation using FP32 scalar instructions with explicit TF32 conversion, and leaves the QK/PV FP4 MMA unchanged.
