@@ -51,7 +51,7 @@ template <int Rows, bool LowPrecisionRowSum = false>
 struct SoftmaxFused{
 
     using TensorT = decltype(make_fragment_like<float>(Shape<Int<Rows>>{}));
-    TensorT row_sum, row_max, scores_scale;
+    TensorT row_sum, row_max, scores_scale, group_sum;
     static constexpr float fp8_scalexfp4_scale = 1.f / (448 * 6);
     static constexpr float fp8_scalexfp4_scale_log2 = -11.392317422778762f; //log2f(fp8_scalexfp4_scale)
     static constexpr float fp4_scale_log2 = -2.584962500721156f; // log2f(fp4_scale)
@@ -60,10 +60,13 @@ struct SoftmaxFused{
     const bool tf32_exp;
     const bool tf32_row_sum;
     const bool tile_row_sum;
+    const int row_sum_group_tiles;
+    int tiles_in_group = 0;
 
     CUTLASS_DEVICE SoftmaxFused(bool tf32_exp = false, bool tf32_row_sum = false,
-                              bool tile_row_sum = false)
-        : tf32_exp(tf32_exp), tf32_row_sum(tf32_row_sum), tile_row_sum(tile_row_sum) {}
+                              bool tile_row_sum = false, int row_sum_group_tiles = 1)
+        : tf32_exp(tf32_exp), tf32_row_sum(tf32_row_sum), tile_row_sum(tile_row_sum),
+          row_sum_group_tiles(row_sum_group_tiles) {}
 
     CUTLASS_DEVICE float exp2(float x) const {
         return tf32_exp ? flash::softmax_exp2_tf32(x) : flash::softmax_exp2_bf16(x);
@@ -83,16 +86,25 @@ struct SoftmaxFused{
         row_sum(row) = add_row_sum(row_sum(row), increment);
     }
 
-    CUTLASS_DEVICE void rescale_row_sum(int row) {
+    CUTLASS_DEVICE bool grouped_row_sum() const {
+        return LowPrecisionRowSum && tile_row_sum && row_sum_group_tiles > 1;
+    }
+
+    CUTLASS_DEVICE float multiply_row_sum(float a, float b) const {
         if constexpr (LowPrecisionRowSum) {
             if (tf32_row_sum) {
-                row_sum(row) = round_tf32(round_tf32(row_sum(row)) * round_tf32(scores_scale(row)));
-            } else {
-                row_sum(row) = __bfloat162float(__hmul(__float2bfloat16_rn(row_sum(row)),
-                                                      __float2bfloat16_rn(scores_scale(row))));
+                return round_tf32(round_tf32(a) * round_tf32(b));
             }
-        } else {
-            row_sum(row) *= scores_scale(row);
+            return __bfloat162float(__hmul(__float2bfloat16_rn(a), __float2bfloat16_rn(b)));
+        }
+        return a * b;
+    }
+
+    CUTLASS_DEVICE void rescale_row_sum(int row) {
+        // Align both accumulators to the current online-softmax maximum.
+        row_sum(row) = multiply_row_sum(row_sum(row), scores_scale(row));
+        if (grouped_row_sum()) {
+            group_sum(row) = multiply_row_sum(group_sum(row), scores_scale(row));
         }
     }
 
@@ -108,7 +120,15 @@ struct SoftmaxFused{
 
     CUTLASS_DEVICE void finish_tile_sum(int row, float tile_sum) {
         if (LowPrecisionRowSum && tile_row_sum) {
-            accumulate_row_sum(row, tile_sum);
+            if (grouped_row_sum()) {
+                group_sum(row) = add_row_sum(group_sum(row), tile_sum);
+                if (tiles_in_group == row_sum_group_tiles) {
+                    accumulate_row_sum(row, group_sum(row));
+                    group_sum(row) = 0.f;
+                }
+            } else {
+                accumulate_row_sum(row, tile_sum);
+            }
         }
     }
 
@@ -124,6 +144,14 @@ struct SoftmaxFused{
         Tensor acc_conversion_view = make_tensor(acc.data(), flash::convert_to_conversion_layout(acc.layout()));
         Tensor acc_conversion_flatten = group_modes<1, 5>(group_modes<0, 2>(flatten(acc_conversion_view)));
         
+        if (grouped_row_sum()) {
+            if constexpr (FirstTile) {
+                clear(group_sum);
+                tiles_in_group = 0;
+            }
+            ++tiles_in_group;
+        }
+
         if constexpr (FirstTile) {
             fill(row_max, -INFINITY);
             clear(row_sum);
@@ -214,6 +242,9 @@ struct SoftmaxFused{
                 // scores_scale(mi) = max_scaled;
             }
         }
+        if (grouped_row_sum() && tiles_in_group == row_sum_group_tiles) {
+            tiles_in_group = 0;
+        }
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < size(AbsMaxP); ++i) {
             CUTLASS_PRAGMA_UNROLL
@@ -227,6 +258,10 @@ struct SoftmaxFused{
         Tensor o_store_reduction_view = make_tensor(o_store.data(), flash::convert_to_reduction_layout(o_store.layout()));
         CUTLASS_PRAGMA_UNROLL
         for (int mi = 0; mi < size(row_max); ++mi) {
+            // Flush the last, potentially incomplete group before the four-thread reduction.
+            if (grouped_row_sum() && tiles_in_group != 0) {
+                accumulate_row_sum(mi, group_sum(mi));
+            }
             CUTLASS_PRAGMA_UNROLL
             for (int i = 1; i < RowReductionThr; i <<= 1) {
                 float sum_recv = __shfl_xor_sync(int32_t(-1), row_sum(mi), i);

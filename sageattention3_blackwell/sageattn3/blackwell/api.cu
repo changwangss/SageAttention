@@ -219,7 +219,8 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
         bool bf16_row_sum,
         bool tf32_exp,
         bool tf32_row_sum,
-        bool tile_row_sum
+        bool tile_row_sum,
+        int row_sum_group_tiles
     ) {
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -327,7 +328,11 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
     params.bf16_row_sum = bf16_row_sum;
     params.tf32_exp = tf32_exp;
     params.tf32_row_sum = tf32_row_sum;
+    TORCH_CHECK(row_sum_group_tiles >= 1, "row_sum_group_tiles must be positive");
+    TORCH_CHECK(row_sum_group_tiles == 1 || (tile_row_sum && (bf16_row_sum || tf32_row_sum) && !p_normalization && !is_causal),
+                "Grouped row sum requires noncausal low-precision tile row sum with the original P denominator");
     params.tile_row_sum = tile_row_sum;
+    params.row_sum_group_tiles = row_sum_group_tiles;
     params.value_means_ptr = value_means.has_value() ? value_means->data_ptr<float>() : nullptr;
     // TODO: 132 sm count?
     auto tile_count_semaphore = is_causal ? torch::full({1}, 132, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));
@@ -370,5 +375,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("bf16_row_sum") = false,
           pybind11::arg("tf32_exp") = false,
           pybind11::arg("tf32_row_sum") = false,
-          pybind11::arg("tile_row_sum") = false);
+          pybind11::arg("tile_row_sum") = false,
+          pybind11::arg("row_sum_group_tiles") = 1);
 }

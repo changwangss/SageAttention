@@ -180,7 +180,7 @@ __global__ void __launch_bounds__(Ktraits::kNWarps * cutlass::NumThreadsPerWarp,
             Tensor tOrO = partition_fragment_C(tiled_mma_pv, select<0, 2>(TileShape_MNK{}));
             // flash::Softmax<2 * (2 * kBlockM / NumMmaThreads)> softmax;
             flash::SoftmaxFused<2 * (2 * kBlockM / NumMmaThreads), Ktraits::LowPrecisionRowSum> softmax_fused(
-                params.tf32_exp, params.tf32_row_sum, params.tile_row_sum);
+                params.tf32_exp, params.tf32_row_sum, params.tile_row_sum, params.row_sum_group_tiles);
             auto block_coord = work_tile_info.get_block_coord(scheduler_params);
             auto [m_block, bidh, bidb] = block_coord;
 

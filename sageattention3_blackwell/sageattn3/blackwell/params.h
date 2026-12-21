@@ -85,6 +85,7 @@ struct Flash_fwd_params : public Qkv_params {
     bool tf32_exp;
     bool tf32_row_sum;
     bool tile_row_sum;
+    int row_sum_group_tiles;
     void * __restrict__ oaccum_ptr;
     void * __restrict__ s_ptr;
 
