@@ -363,6 +363,11 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
 
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+#if defined(SAGEATTN3_BF16_MMA_ACCUMULATOR)
+    m.attr("mma_accumulator") = "bf16-emulated-k64";
+#else
+    m.attr("mma_accumulator") = "fp32";
+#endif
     m.doc() = "FlashAttention";
     m.def("fwd", &mha_fwd, "Forward pass",
           pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),

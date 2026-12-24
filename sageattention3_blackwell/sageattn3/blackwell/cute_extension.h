@@ -19,6 +19,9 @@
 #include "cutlass/cutlass.h"
 #include "cutlass/float8.h"
 #include "cutlass/float_subbyte.h"
+#if defined(SAGEATTN3_BF16_MMA_ACCUMULATOR)
+#include <cuda_bf16.h>
+#endif
 
 namespace cute::SM120::BLOCKSCALED {
 
@@ -129,6 +132,30 @@ struct SM120_16x32x64_TN_VS_NVFP4 {
           "f"(c6),   "f"(c7),   "f"(c14),   "f"(c15),
           "r"(uint32_t(sfa0)) , "h"(bidA), "h"(tidA),
           "r"(uint32_t(sfb0)) , "h"(bidB), "h"(tidB3));
+#if defined(SAGEATTN3_BF16_MMA_ACCUMULATOR)
+    // Each m16n8k64 instruction writes disjoint columns. Round all four
+    // outputs before the caller can consume them in the next K=64 MMA.
+    // The native NVFP4 instruction still takes and returns FP32 registers.
+    auto round_accumulator = [](float value) {
+      return __bfloat162float(__float2bfloat16_rn(value));
+    };
+    d0 = round_accumulator(d0);
+    d1 = round_accumulator(d1);
+    d2 = round_accumulator(d2);
+    d3 = round_accumulator(d3);
+    d4 = round_accumulator(d4);
+    d5 = round_accumulator(d5);
+    d6 = round_accumulator(d6);
+    d7 = round_accumulator(d7);
+    d8 = round_accumulator(d8);
+    d9 = round_accumulator(d9);
+    d10 = round_accumulator(d10);
+    d11 = round_accumulator(d11);
+    d12 = round_accumulator(d12);
+    d13 = round_accumulator(d13);
+    d14 = round_accumulator(d14);
+    d15 = round_accumulator(d15);
+#endif
 #else
     CUTE_INVALID_CONTROL_PATH("Attempting to use SM120::BLOCKSCALED::SM120_16x8x64_TN_VS without CUTE_ARCH_MXF4NVF4_4X_UE4M3_MMA_ENABLED");
 #endif

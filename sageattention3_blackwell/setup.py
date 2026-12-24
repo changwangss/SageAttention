@@ -120,6 +120,11 @@ if not SKIP_CUDA_BUILD:
         cutlass_dir / "tools" / "util" / "include",
     ]
 
+    mma_accumulator = os.getenv("SAGEATTN3_MMA_ACCUMULATOR", "fp32")
+    if mma_accumulator not in {"fp32", "bf16"}:
+        raise ValueError("SAGEATTN3_MMA_ACCUMULATOR must be fp32 or bf16")
+    accumulator_flags = ["-DSAGEATTN3_BF16_MMA_ACCUMULATOR"] if mma_accumulator == "bf16" else []
+
     ext_modules.append(
         CUDAExtension(
             name="fp4attn_cuda",
@@ -127,7 +132,7 @@ if not SKIP_CUDA_BUILD:
             extra_compile_args={
                 "cxx": ["-O3", "-std=c++20"],
                 "nvcc": append_nvcc_threads(
-                    nvcc_flags + ["-DEXECMODE=0"] + cc_flag
+                    nvcc_flags + ["-DEXECMODE=0"] + accumulator_flags + cc_flag
                 ),
             },
             include_dirs=include_dirs,
